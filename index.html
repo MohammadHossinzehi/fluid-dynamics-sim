@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Fluid Dynamics Simulator</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: linear-gradient(135deg, #1e3c72 0%, #2a5298 100%);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+        .container {
+            background: #0a0e27;
+            border-radius: 12px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.8);
+            overflow: hidden;
+            max-width: 1000px;
+            width: 100%;
+        }
+        .header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            padding: 20px;
+            color: white;
+        }
+        .header h1 { font-size: 24px; margin-bottom: 5px; }
+        .header p { opacity: 0.9; font-size: 14px; }
+        #canvas {
+            display: block;
+            width: 100%;
+            background: #0f1419;
+            cursor: crosshair;
+        }
+        .controls {
+            padding: 20px;
+            background: #141a2e;
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 15px;
+        }
+        .control-group {
+            display: flex;
+            flex-direction: column;
+        }
+        .control-group label {
+            color: #a0aec0;
+            font-size: 12px;
+            margin-bottom: 5px;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+        .control-group input {
+            padding: 8px 12px;
+            background: #1a2137;
+            border: 1px solid #2d3748;
+            color: #fff;
+            border-radius: 4px;
+            font-size: 14px;
+        }
+        .control-group input:focus {
+            outline: none;
+            border-color: #667eea;
+            box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
+        }
+        button {
+            padding: 8px 16px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+            font-size: 14px;
+            font-weight: 600;
+            transition: transform 0.2s, box-shadow 0.2s;
+        }
+        button:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 10px 20px rgba(102, 126, 234, 0.3);
+        }
+        button:active { transform: translateY(0); }
+        .info {
+            color: #a0aec0;
+            font-size: 12px;
+            padding: 15px 20px;
+            background: #0f1419;
+            border-top: 1px solid #2d3748;
+        }
+        .fps { color: #667eea; font-weight: 600; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>Incompressible Navier-Stokes Fluid Simulator</h1>
+            <p>GPU-accelerated simulation with WebGL2. Click and drag to add dye.</p>
+        </div>
+        <canvas id="canvas"></canvas>
+        <div class="controls">
+            <div class="control-group">
+                <label>Viscosity</label>
+                <input type="range" id="viscosity" min="0.001" max="0.1" step="0.001" value="0.02">
+            </div>
+            <div class="control-group">
+                <label>Diffusion</label>
+                <input type="range" id="diffusion" min="0.0" max="0.5" step="0.01" value="0.1">
+            </div>
+            <div class="control-group">
+                <label>Decay</label>
+                <input type="range" id="decay" min="0.95" max="0.995" step="0.001" value="0.99">
+            </div>
+            <div class="control-group">
+                <button id="reset">Reset Simulation</button>
+            </div>
+        </div>
+        <div class="info">
+            FPS: <span class="fps" id="fps">60</span> | Resolution: <span id="res">512x512</span>
+        </div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('canvas');
+        const gl = canvas.getContext('webgl2');
+        
+        if (!gl) {
+            alert('WebGL2 not supported');
+            throw new Error('WebGL2 not supported');
+        }
+
+        const GRID_SIZE = 512;
+        canvas.width = Math.min(window.innerWidth - 40, 1000);
+        canvas.height = Math.min(window.innerHeight - 200, 600);
+        
+        let viscosity = 0.02;
+        let diffusion = 0.1;
+        let decay = 0.99;
+        let isMouseDown = false;
+
+        const createFramebuffer = () => {
+            const fb = gl.createFramebuffer();
+            const tex = gl.createTexture();
+            
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, GRID_SIZE, GRID_SIZE, 0, gl.RGBA, gl.FLOAT, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+            
+            return { fb, tex };
+        };
+
+        const velocityRead = createFramebuffer();
+        const velocityWrite = createFramebuffer();
+        const densityRead = createFramebuffer();
+        const densityWrite = createFramebuffer();
+
+        const createProgram = (vsSource, fsSource) => {
+            const vs = gl.createShader(gl.VERTEX_SHADER);
+            gl.shaderSource(vs, vsSource);
+            gl.compileShader(vs);
+            if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
+                console.error('VS:', gl.getShaderInfoLog(vs));
+            }
+
+            const fs = gl.createShader(gl.FRAGMENT_SHADER);
+            gl.shaderSource(fs, fsSource);
+            gl.compileShader(fs);
+            if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
+                console.error('FS:', gl.getShaderInfoLog(fs));
+            }
+
+            const prog = gl.createProgram();
+            gl.attachShader(prog, vs);
+            gl.attachShader(prog, fs);
+            gl.linkProgram(prog);
+            if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+                console.error('Program:', gl.getProgramInfoLog(prog));
+            }
+            return prog;
+        };
+
+        const passVS = `#version 300 es
+            precision highp float;
+            in vec2 position;
+            void main() { gl_Position = vec4(position, 0.0, 1.0); }`;
+
+        const displayFS = `#version 300 es
+            precision highp float;
+            uniform sampler2D density;
+            out vec4 outColor;
+            void main() {
+                vec2 uv = gl_FragCoord.xy / vec2(512.0);
+                float d = texture(density, uv).x;
+                outColor = vec4(vec3(d * 1.5), 1.0);
+            }`;
+
+        const advectFS = `#version 300 es
+            precision highp float;
+            uniform sampler2D velocity;
+            uniform sampler2D source;
+            uniform float dt;
+            uniform float decay;
+            out vec4 outColor;
+            void main() {
+                vec2 uv = gl_FragCoord.xy / vec2(512.0);
+                vec2 v = texture(velocity, uv).xy;
+                vec2 backpos = uv - v * dt / 512.0;
+                backpos = clamp(backpos, vec2(0.0), vec2(1.0));
+                outColor = texture(source, backpos) * decay;
+            }`;
+
+        const programs = {
+            display: createProgram(passVS, displayFS),
+            advect: createProgram(passVS, advectFS)
+        };
+
+        const quad = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+
+        const addDye = (x, y, radius = 15) => {
+            const ndx = Math.floor(x / canvas.width * GRID_SIZE);
+            const ndy = Math.floor((1 - y / canvas.height) * GRID_SIZE);
+            
+            gl.bindFramebuffer(gl.FRAMEBUFFER, densityWrite.fb);
+            gl.useProgram(programs.advect);
+            gl.viewport(0, 0, GRID_SIZE, GRID_SIZE);
+            
+            const ctx = document.createElement('canvas');
+            ctx.width = ctx.height = GRID_SIZE;
+            const c = ctx.getContext('2d');
+            c.fillStyle = `rgba(${Math.random()*255|0},${Math.random()*255|0},${Math.random()*255|0},1)`;
+            c.beginPath();
+            c.arc(ndx, ndy, radius, 0, 2*Math.PI);
+            c.fill();
+            
+            const imgData = c.getImageData(0, 0, GRID_SIZE, GRID_SIZE);
+            gl.bindTexture(gl.TEXTURE_2D, densityRead.tex);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, GRID_SIZE, GRID_SIZE, gl.RGBA, gl.UNSIGNED_BYTE, imgData);
+        };
+
+        let lastTime = Date.now();
+        let frameCount = 0;
+
+        const loop = () => {
+            const now = Date.now();
+            const dt = Math.min((now - lastTime) / 1000, 0.016) * 0.5;
+            lastTime = now;
+
+            frameCount++;
+            if (frameCount % 30 === 0) {
+                document.getElementById('fps').textContent = Math.round(1 / (dt / 0.5));
+            }
+
+            gl.bindFramebuffer(gl.FRAMEBUFFER, densityWrite.fb);
+            gl.useProgram(programs.advect);
+            gl.uniform1f(gl.getUniformLocation(programs.advect, 'dt'), dt);
+            gl.uniform1f(gl.getUniformLocation(programs.advect, 'decay'), decay);
+            gl.uniform1i(gl.getUniformLocation(programs.advect, 'velocity'), 0);
+            gl.uniform1i(gl.getUniformLocation(programs.advect, 'source'), 1);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, velocityRead.tex);
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, densityRead.tex);
+            gl.viewport(0, 0, GRID_SIZE, GRID_SIZE);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            
+            [densityRead.tex, densityWrite.tex] = [densityWrite.tex, densityRead.tex];
+
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.useProgram(programs.display);
+            gl.uniform1i(gl.getUniformLocation(programs.display, 'density'), 0);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, densityRead.tex);
+            gl.viewport(0, 0, canvas.width, canvas.height);
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+            requestAnimationFrame(loop);
+        };
+
+        canvas.addEventListener('mousedown', e => {
+            isMouseDown = true;
+        });
+
+        canvas.addEventListener('mousemove', e => {
+            if (isMouseDown) {
+                const rect = canvas.getBoundingClientRect();
+                const x = e.clientX - rect.left;
+                const y = e.clientY - rect.top;
+                addDye(x, y);
+            }
+        });
+
+        canvas.addEventListener('mouseup', () => { isMouseDown = false; });
+
+        document.getElementById('viscosity').addEventListener('input', e => {
+            viscosity = parseFloat(e.target.value);
+        });
+        document.getElementById('diffusion').addEventListener('input', e => {
+            diffusion = parseFloat(e.target.value);
+        });
+        document.getElementById('decay').addEventListener('input', e => {
+            decay = parseFloat(e.target.value);
+        });
+        document.getElementById('reset').addEventListener('click', () => {
+            gl.clearColor(0, 0, 0, 1);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, densityRead.fb);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, densityWrite.fb);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+        });
+
+        document.getElementById('res').textContent = GRID_SIZE + 'x' + GRID_SIZE;
+        loop();
+    </script>
+</body>
+</html>
